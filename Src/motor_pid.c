@@ -8,6 +8,7 @@
 
 #include "motor_pid.h"
 #include "math.h"
+#include <stdlib.h>
 
 void PID_Init(PID_Controller_t *pid, float p, float i, float d, float min_out, float max_out) {
     pid->kp = p;
