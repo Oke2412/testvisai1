@@ -21,7 +21,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "motor_pid.h"
+#include "encoder.h"
+#include "icm20948.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -49,7 +51,13 @@ TIM_HandleTypeDef htim5;
 TIM_HandleTypeDef htim8;
 
 /* USER CODE BEGIN PV */
-
+RobotOdometry_t odom;
+PID_Controller_t pid_left;
+PID_Controller_t pid_right;
+ICM20948_Data_t imu_data;
+// MONG MUỐN (Setpoint): Vận tốc mục tiêu (m/s)
+float target_speed_L = 0.0f; // Bánh trái muốn chạy 0.5 m/s
+float target_speed_R = 0.0f; // Bánh phải muốn chạy 0.5 m/s
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -106,7 +114,12 @@ int main(void)
   MX_TIM8_Init();
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
-
+  Encoder_Init(&htim3, &htim8);
+  Motor_Init(&htim2, &htim5);
+  PID_Init(&pid_left,  80.0f, 10.0f, 0.5f, -100.0f, 100.0f);
+  PID_Init(&pid_right, 80.0f, 10.0f, 0.5f, -100.0f, 100.0f);
+  ICM_Init(&hi2c1);
+  uint32_t last_time = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -117,6 +130,33 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+	  uint32_t now = HAL_GetTick();
+
+	      // Tạo vòng lặp điều khiển chính xác mỗi 10ms (100Hz)
+	      if(now - last_time >= 10)
+	      {
+	          float dt = (now - last_time) / 1000.0f; // dt tính bằng giây (~0.01s)
+	          last_time = now;
+
+	          // --- BƯỚC 1: ĐO LƯỜNG THỰC TẾ (SENSOR) ---
+	          ICM_ReadAccelGyro(&hi2c1, &imu_data);
+	          Encoder_Update(&odom, &htim3, &htim8, dt);
+	          // Sau lệnh này, odom.left.velocity_mps chứa vận tốc thực tế hiện tại
+
+	          // --- BƯỚC 2: TÍNH TOÁN PID ---
+	          // Đầu vào PID: Setpoint (Vận tốc mong muốn) và Measured (Vận tốc đo từ Encoder)
+	          // Đầu ra PID: % PWM từ -100 đến 100
+	          float pwm_L = PID_Compute(&pid_left, target_speed_L, odom.left.velocity_mps, dt);
+	          float pwm_R = PID_Compute(&pid_right, target_speed_R, odom.right.velocity_mps, dt);
+
+	          // --- BƯỚC 3: XUẤT PWM RA MOTOR ---
+	          // Giả sử bánh TRÁI dùng TIM2: CH3 là tiến, CH4 là lùi
+	          Motor_SetPWM(&htim2, TIM_CHANNEL_3, TIM_CHANNEL_4, pwm_L);
+
+	          // Giả sử bánh PHẢI dùng TIM5: CH3 là tiến, CH4 là lùi
+	          Motor_SetPWM(&htim5, TIM_CHANNEL_3, TIM_CHANNEL_4, pwm_R);
+	      }
+
   }
   /* USER CODE END 3 */
 }
