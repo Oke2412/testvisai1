@@ -7,6 +7,7 @@
 
 
 #include "motor_pid.h"
+#include "math.h"
 
 void PID_Init(PID_Controller_t *pid, float p, float i, float d, float min_out, float max_out) {
     pid->kp = p;
@@ -54,28 +55,97 @@ void Motor_Init(TIM_HandleTypeDef *htim_pwm_L, TIM_HandleTypeDef *htim_pwm_R) {
  * ch_rev: Kênh PWM chạy lùi
  * percent: Từ -100.0 đến 100.0
  */
-void Motor_SetPWM(TIM_HandleTypeDef *htim, uint32_t ch_fwd, uint32_t ch_rev, float percent) {
-    // Giới hạn phần trăm
+void Motor_SetPWM(TIM_HandleTypeDef *htim, uint32_t ch_fwd, uint32_t ch_rev, float percent, uint32_t arr_val, Motor_Offset_t *offset) {
+    // Giới hạn phần trăm an toàn
     if (percent > 100.0f) percent = 100.0f;
     if (percent < -100.0f) percent = -100.0f;
 
-    // Lấy giá trị thanh ghi tự nạp lại (Auto-reload) của Timer để băm xung cho đúng
-    uint32_t arr_val = __HAL_TIM_GET_AUTORELOAD(htim);
-    uint32_t ccr_val = (uint32_t)((fabs(percent) / 100.0f) * arr_val);
-
     if (percent > 0.0f) {
-        // Chạy tiến: Kênh tiến xuất xung, kênh lùi tắt (0)
+        // Tốc độ tiến: Ánh xạ (Map) từ offset_fwd đến arr_val
+        uint32_t ccr_val = offset->offset_fwd + (uint32_t)((percent / 100.0f) * (arr_val - offset->offset_fwd));
         __HAL_TIM_SET_COMPARE(htim, ch_fwd, ccr_val);
         __HAL_TIM_SET_COMPARE(htim, ch_rev, 0);
     }
     else if (percent < 0.0f) {
-        // Chạy lùi: Kênh lùi xuất xung, kênh tiến tắt (0)
+        // Tốc độ lùi: Ánh xạ (Map) từ offset_rev đến arr_val
+        float abs_percent = fabs(percent);
+        uint32_t ccr_val = offset->offset_rev + (uint32_t)((abs_percent / 100.0f) * (arr_val - offset->offset_rev));
         __HAL_TIM_SET_COMPARE(htim, ch_fwd, 0);
         __HAL_TIM_SET_COMPARE(htim, ch_rev, ccr_val);
     }
     else {
-        // Dừng động cơ: Cả 2 kênh đều tắt
+        // Dừng động cơ (0%)
         __HAL_TIM_SET_COMPARE(htim, ch_fwd, 0);
         __HAL_TIM_SET_COMPARE(htim, ch_rev, 0);
     }
+}
+
+
+/*
+ * Hàm tự động dò tìm điểm nhúc nhích cho 1 chiều quay
+ */
+uint32_t Motor_AutoTuneSingleChannel(TIM_HandleTypeDef *htim_pwm, uint32_t ch_active, uint32_t ch_idle, TIM_HandleTypeDef *htim_enc, uint32_t arr_val) {
+    uint32_t found_offset = 0;
+
+    // Đảm bảo động cơ đang dừng hẳn trước khi test
+    __HAL_TIM_SET_COMPARE(htim_pwm, ch_idle, 0);
+    __HAL_TIM_SET_COMPARE(htim_pwm, ch_active, 0);
+    HAL_Delay(300);
+
+    // Bước nhảy tăng PWM: Mỗi lần tăng 1% dải ARR (Ramp-up từ từ)
+    uint32_t step = arr_val / 100;
+    if (step == 0) step = 1;
+
+    // Quét CCR từ 0 đến 60% ARR (đề phòng motor bị rít mỡ bò)
+    for (uint32_t pulse = 0; pulse <= (arr_val * 6 / 10); pulse += step) {
+
+        // 1. Xuất PWM
+        __HAL_TIM_SET_COMPARE(htim_pwm, ch_active, pulse);
+
+        // 2. Đợi 30ms để cuộn dây động cơ nạp từ thông và phản ứng
+        HAL_Delay(30);
+
+        // 3. Đọc giá trị Encoder ban đầu (ép kiểu int16_t để tự xử lý tràn timer 0-65535)
+        int16_t start_cnt = (int16_t)htim_enc->Instance->CNT;
+
+        // 4. Đợi 50ms để xem bánh xe có nhúc nhích tạo ra xung không
+        HAL_Delay(50);
+
+        // 5. Đọc giá trị Encoder lúc sau
+        int16_t end_cnt = (int16_t)htim_enc->Instance->CNT;
+
+        // 6. Tính số xung sinh ra (Delta)
+        int16_t delta = end_cnt - start_cnt;
+
+        if (abs(delta) >= 3) { // Ngưỡng lọc nhiễu rung lắc: >= 3 xung
+            /*
+             * LƯU Ý VẬT LÝ: Lực ma sát nghỉ luôn LỚN HƠN lực ma sát trượt.
+             * Nghĩa là PWM để "bắt đầu nhúc nhích" sẽ hơi dư so với PWM để "duy trì quay rất chậm".
+             * Do đó, ta lùi lại 1 step để lấy đúng mép offset chân thực nhất.
+             */
+            if (pulse > step) {
+                found_offset = pulse - step;
+            } else {
+                found_offset = pulse;
+            }
+            break;
+        }
+    }
+
+    // Tắt PWM lập tức sau khi dò xong
+    __HAL_TIM_SET_COMPARE(htim_pwm, ch_active, 0);
+    HAL_Delay(200); // Nghỉ 200ms để triệt tiêu quán tính trước khi test chiều ngược lại
+
+    return found_offset;
+}
+
+/*
+ * Hàm tự động dò cả 2 chiều Tiến & Lùi cho 1 động cơ
+ */
+void Motor_AutoTune(TIM_HandleTypeDef *htim_pwm, uint32_t ch_fwd, uint32_t ch_rev, TIM_HandleTypeDef *htim_enc, uint32_t arr_val, Motor_Offset_t *out_offset) {
+    // Dò chiều Tiến
+    out_offset->offset_fwd = Motor_AutoTuneSingleChannel(htim_pwm, ch_fwd, ch_rev, htim_enc, arr_val);
+
+    // Dò chiều Lùi
+    out_offset->offset_rev = Motor_AutoTuneSingleChannel(htim_pwm, ch_rev, ch_fwd, htim_enc, arr_val);
 }

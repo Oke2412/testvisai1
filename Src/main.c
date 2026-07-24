@@ -56,8 +56,10 @@ PID_Controller_t pid_left;
 PID_Controller_t pid_right;
 ICM20948_Data_t imu_data;
 // MONG MUỐN (Setpoint): Vận tốc mục tiêu (m/s)
-float target_speed_L = 0.0f; // Bánh trái muốn chạy 0.5 m/s
-float target_speed_R = 0.0f; // Bánh phải muốn chạy 0.5 m/s
+float target_speed_L = 0.5f; // Bánh trái muốn chạy 0.5 m/s
+float target_speed_R = 0.5f; // Bánh phải muốn chạy 0.5 m/s
+Motor_Offset_t motor_offset = {0, 0, 0, 0, 4499}; // Ví dụ ARR = 999 (0-100% duty tương ứng 0-999)
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -114,7 +116,7 @@ int main(void)
   MX_TIM8_Init();
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
-  Encoder_Init(&htim3, &htim8);
+  Encoder_Init(&htim8, &htim3);
   Motor_Init(&htim2, &htim5);
   PID_Init(&pid_left,  80.0f, 10.0f, 0.5f, -100.0f, 100.0f);
   PID_Init(&pid_right, 80.0f, 10.0f, 0.5f, -100.0f, 100.0f);
@@ -135,6 +137,7 @@ int main(void)
 	      // Tạo vòng lặp điều khiển chính xác mỗi 10ms (100Hz)
 	      if(now - last_time >= 10)
 	      {
+
 	          float dt = (now - last_time) / 1000.0f; // dt tính bằng giây (~0.01s)
 	          last_time = now;
 
@@ -146,15 +149,15 @@ int main(void)
 	          // --- BƯỚC 2: TÍNH TOÁN PID ---
 	          // Đầu vào PID: Setpoint (Vận tốc mong muốn) và Measured (Vận tốc đo từ Encoder)
 	          // Đầu ra PID: % PWM từ -100 đến 100
+
 	          float pwm_L = PID_Compute(&pid_left, target_speed_L, odom.left.velocity_mps, dt);
 	          float pwm_R = PID_Compute(&pid_right, target_speed_R, odom.right.velocity_mps, dt);
-
 	          // --- BƯỚC 3: XUẤT PWM RA MOTOR ---
 	          // Giả sử bánh TRÁI dùng TIM2: CH3 là tiến, CH4 là lùi
-	          Motor_SetPWM(&htim2, TIM_CHANNEL_3, TIM_CHANNEL_4, pwm_L);
+	          Motor_SetPWM(&htim2, TIM_CHANNEL_3, TIM_CHANNEL_4, 56.0f, 4499);
 
 	          // Giả sử bánh PHẢI dùng TIM5: CH3 là tiến, CH4 là lùi
-	          Motor_SetPWM(&htim5, TIM_CHANNEL_3, TIM_CHANNEL_4, pwm_R);
+	          Motor_SetPWM(&htim5, TIM_CHANNEL_3, TIM_CHANNEL_4, 56.0f, 4499);
 	      }
 
   }
@@ -315,7 +318,7 @@ static void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 0;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 200000;
+  htim2.Init.Period = 4499;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
@@ -418,7 +421,7 @@ static void MX_TIM5_Init(void)
   htim5.Instance = TIM5;
   htim5.Init.Prescaler = 0;
   htim5.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim5.Init.Period = 200000;
+  htim5.Init.Period = 4499;
   htim5.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim5.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim5) != HAL_OK)
