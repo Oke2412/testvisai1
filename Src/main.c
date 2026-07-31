@@ -18,12 +18,18 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "cmsis_os.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "motor_pid.h"
 #include "encoder.h"
 #include "icm20948.h"
+#include "uart_comm.h"
+#include <stdio.h>
+#include <string.h>
+#include "battery_monitor.h"
+#include "robot_control.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -42,6 +48,8 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
 I2C_HandleTypeDef hi2c1;
 
 TIM_HandleTypeDef htim1;
@@ -50,26 +58,73 @@ TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim5;
 TIM_HandleTypeDef htim8;
 
+UART_HandleTypeDef huart4;
+UART_HandleTypeDef huart1;
+DMA_HandleTypeDef hdma_uart4_rx;
+
+/* Definitions for defaultTask */
+osThreadId_t defaultTaskHandle;
+const osThreadAttr_t defaultTask_attributes = {
+  .name = "defaultTask",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for Task_Control */
+osThreadId_t Task_ControlHandle;
+const osThreadAttr_t Task_Control_attributes = {
+  .name = "Task_Control",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityRealtime,
+};
+/* Definitions for Task_Sensor */
+osThreadId_t Task_SensorHandle;
+const osThreadAttr_t Task_Sensor_attributes = {
+  .name = "Task_Sensor",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityAboveNormal,
+};
+/* Definitions for Task_Comm */
+osThreadId_t Task_CommHandle;
+const osThreadAttr_t Task_Comm_attributes = {
+  .name = "Task_Comm",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for UartCmdQueue */
+osMessageQueueId_t UartCmdQueueHandle;
+const osMessageQueueAttr_t UartCmdQueue_attributes = {
+  .name = "UartCmdQueue"
+};
 /* USER CODE BEGIN PV */
 RobotOdometry_t odom;
 PID_Controller_t pid_left;
 PID_Controller_t pid_right;
 ICM20948_Data_t imu_data;
-// MONG MUỐN (Setpoint): Vận tốc mục tiêu (m/s)
-float target_speed_L = 0.5f; // Bánh trái muốn chạy 0.5 m/s
-float target_speed_R = 0.5f; // Bánh phải muốn chạy 0.5 m/s
+PID_Controller_t pid_heading;
+Motor_Offset_t offset_left_base, offset_right_base;
+Motor_Offset_t offset_left_real, offset_right_real;
+uint32_t arr_left, arr_right;
 
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_TIM1_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_TIM8_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_UART4_Init(void);
+static void MX_ADC1_Init(void);
+void StartDefaultTask(void *argument);
+void StartTask02(void *argument);
+void StartTask03(void *argument);
+void StartTask04(void *argument);
+
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -108,69 +163,95 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_TIM1_Init();
   MX_TIM2_Init();
   MX_TIM3_Init();
   MX_TIM5_Init();
   MX_TIM8_Init();
   MX_I2C1_Init();
+  MX_USART1_UART_Init();
+  MX_UART4_Init();
+  MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
   Encoder_Init(&htim8, &htim3);
   Motor_Init(&htim2, &htim5);
-  PID_Init(&pid_left,  80.0f, 10.0f, 0.5f, -100.0f, 100.0f);
-  PID_Init(&pid_right, 80.0f, 10.0f, 0.5f, -100.0f, 100.0f);
+  PID_Init(&pid_left,  150.0f, 300.0f, 0.0f, -100.0f, 100.0f);
+  PID_Init(&pid_right, 150.0f, 300.0f, 0.0f, -100.0f, 100.0f);
+  PID_Init(&pid_heading, 0.5f, 0.01f, 0.0f, -1.5f, 1.5f);
   ICM_Init(&hi2c1);
-  uint32_t last_time = HAL_GetTick();
-  // Khai báo biến lưu offset
-  Motor_Offset_t offset_left;
-  Motor_Offset_t offset_right;
+  UART_Comm_Init(&huart4);
+  Battery_Init(&hadc1);
+  ICM_Calibrate(&hi2c1);
   // Lấy ARR của Timer
-  uint32_t arr_left = __HAL_TIM_GET_AUTORELOAD(&htim2);
-  uint32_t arr_right = __HAL_TIM_GET_AUTORELOAD(&htim5);
+  arr_left = __HAL_TIM_GET_AUTORELOAD(&htim2);
+  arr_right = __HAL_TIM_GET_AUTORELOAD(&htim5);
+
   // --- DÒ OFFSET TỰ ĐỘNG ---
   // Bánh trái: PWM TIM2, Encoder TIM3
-  Motor_AutoTune(&htim2, TIM_CHANNEL_3, TIM_CHANNEL_4, &htim3, arr_left, &offset_left);
+  Motor_AutoTune(&htim2, TIM_CHANNEL_3, TIM_CHANNEL_4, &htim3, arr_left, &offset_left_base);
 
   // Bánh phải: PWM TIM5, Encoder TIM8
-  Motor_AutoTune(&htim5, TIM_CHANNEL_3, TIM_CHANNEL_4, &htim8, arr_right, &offset_right);
+  Motor_AutoTune(&htim5, TIM_CHANNEL_3, TIM_CHANNEL_4, &htim8, arr_right, &offset_right_base);
   /* USER CODE END 2 */
+
+  /* Init scheduler */
+  osKernelInitialize();
+
+  /* USER CODE BEGIN RTOS_MUTEX */
+  /* add mutexes, ... */
+  /* USER CODE END RTOS_MUTEX */
+
+  /* USER CODE BEGIN RTOS_SEMAPHORES */
+  /* add semaphores, ... */
+  /* USER CODE END RTOS_SEMAPHORES */
+
+  /* USER CODE BEGIN RTOS_TIMERS */
+  /* start timers, add new ones, ... */
+  /* USER CODE END RTOS_TIMERS */
+
+  /* Create the queue(s) */
+  /* creation of UartCmdQueue */
+  UartCmdQueueHandle = osMessageQueueNew (10, 32, &UartCmdQueue_attributes);
+
+  /* USER CODE BEGIN RTOS_QUEUES */
+  /* add queues, ... */
+  /* USER CODE END RTOS_QUEUES */
+
+  /* Create the thread(s) */
+  /* creation of defaultTask */
+  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+
+  /* creation of Task_Control */
+  Task_ControlHandle = osThreadNew(StartTask02, NULL, &Task_Control_attributes);
+
+  /* creation of Task_Sensor */
+  Task_SensorHandle = osThreadNew(StartTask03, NULL, &Task_Sensor_attributes);
+
+  /* creation of Task_Comm */
+  Task_CommHandle = osThreadNew(StartTask04, NULL, &Task_Comm_attributes);
+
+  /* USER CODE BEGIN RTOS_THREADS */
+  /* add threads, ... */
+  /* USER CODE END RTOS_THREADS */
+
+  /* USER CODE BEGIN RTOS_EVENTS */
+  /* add events, ... */
+  /* USER CODE END RTOS_EVENTS */
+
+  /* Start scheduler */
+  osKernelStart();
+
+  /* We should never get here as control is now taken by the scheduler */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  uint32_t now = HAL_GetTick();
-
-	      // Tạo vòng lặp điều khiển chính xác mỗi 10ms (100Hz)
-	      if(now - last_time >= 10)
-	      {
-
-	          float dt = (now - last_time) / 1000.0f; // dt tính bằng giây (~0.01s)
-	          last_time = now;
-
-	          // --- BƯỚC 1: ĐO LƯỜNG THỰC TẾ (SENSOR) ---
-	          ICM_ReadAccelGyro(&hi2c1, &imu_data);
-	          Encoder_Update(&odom, &htim3, &htim8, dt);
-	          // Sau lệnh này, odom.left.velocity_mps chứa vận tốc thực tế hiện tại
-
-	          // --- BƯỚC 2: TÍNH TOÁN PID ---
-	          // Đầu vào PID: Setpoint (Vận tốc mong muốn) và Measured (Vận tốc đo từ Encoder)
-	          // Đầu ra PID: % PWM từ -100 đến 100
-
-	          float pwm_L = PID_Compute(&pid_left, target_speed_L, odom.left.velocity_mps, dt);
-	          float pwm_R = PID_Compute(&pid_right, target_speed_R, odom.right.velocity_mps, dt);
-	          // --- BƯỚC 3: XUẤT PWM RA MOTOR ---
-	          // Giả sử bánh TRÁI dùng TIM2: CH3 là tiến, CH4 là lùi
-	          Motor_SetPWM(&htim2, TIM_CHANNEL_3, TIM_CHANNEL_4, 56.0f, 4499,&offset_left);
-
-	          // Giả sử bánh PHẢI dùng TIM5: CH3 là tiến, CH4 là lùi
-	          Motor_SetPWM(&htim5, TIM_CHANNEL_3, TIM_CHANNEL_4, 56.0f, 4499,&offset_right);
-	      }
-
+    osDelay(1000); // Trả CPU lại cho các task, không dùng while(1) gốc nữa
   }
   /* USER CODE END 3 */
 }
@@ -226,6 +307,58 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ScanConvMode = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_5;
+  sConfig.Rank = 1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_15CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
 }
 
 /**
@@ -524,35 +657,103 @@ static void MX_TIM8_Init(void)
 }
 
 /**
+  * @brief UART4 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_UART4_Init(void)
+{
+
+  /* USER CODE BEGIN UART4_Init 0 */
+
+  /* USER CODE END UART4_Init 0 */
+
+  /* USER CODE BEGIN UART4_Init 1 */
+
+  /* USER CODE END UART4_Init 1 */
+  huart4.Instance = UART4;
+  huart4.Init.BaudRate = 38400;
+  huart4.Init.WordLength = UART_WORDLENGTH_8B;
+  huart4.Init.StopBits = UART_STOPBITS_1;
+  huart4.Init.Parity = UART_PARITY_NONE;
+  huart4.Init.Mode = UART_MODE_TX_RX;
+  huart4.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart4.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN UART4_Init 2 */
+
+  /* USER CODE END UART4_Init 2 */
+
+}
+
+/**
+  * @brief USART1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART1_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART1_Init 0 */
+
+  /* USER CODE END USART1_Init 0 */
+
+  /* USER CODE BEGIN USART1_Init 1 */
+
+  /* USER CODE END USART1_Init 1 */
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 9600;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART1_Init 2 */
+
+  /* USER CODE END USART1_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Stream2_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream2_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream2_IRQn);
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
   */
 static void MX_GPIO_Init(void)
 {
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOH_CLK_ENABLE();
-  __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
-
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3|GPIO_PIN_4
-                          |GPIO_PIN_5, GPIO_PIN_RESET);
-
-  /*Configure GPIO pins : PC1 PC2 PC3 PC4
-                           PC5 */
-  GPIO_InitStruct.Pin = GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3|GPIO_PIN_4
-                          |GPIO_PIN_5;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+  __HAL_RCC_GPIOC_CLK_ENABLE();
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -562,6 +763,116 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 
 /* USER CODE END 4 */
+
+/* USER CODE BEGIN Header_StartDefaultTask */
+/**
+  * @brief  Function implementing the defaultTask thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_StartDefaultTask */
+void StartDefaultTask(void *argument)
+{
+  /* USER CODE BEGIN 5 */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END 5 */
+}
+
+/* USER CODE BEGIN Header_StartTask02 */
+/**
+* @brief Function implementing the Task_Control thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartTask02 */
+void StartTask02(void *argument)
+{
+  /* USER CODE BEGIN StartTask02 */
+  uint32_t last_wake_time = osKernelGetTickCount();
+  float dt = 0.01f; // 10ms
+
+  /* Infinite loop */
+  for(;;)
+  {
+    // 1. Cập nhật tọa độ từ Encoder + Gyro
+    Odometry_Update(&odom, &htim3, &htim8, imu_data.gz, dt);
+    
+    // 2. Xử lý thuật toán bám góc và tính PID
+    RobotControl_Update(dt);
+    
+    // 3. Đảm bảo luồng lặp chính xác 10ms (Real-time tuyệt đối)
+    osDelayUntil(last_wake_time + 10);
+    last_wake_time += 10;
+  }
+  /* USER CODE END StartTask02 */
+}
+
+/* USER CODE BEGIN Header_StartTask03 */
+/**
+* @brief Function implementing the Task_Sensor thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartTask03 */
+void StartTask03(void *argument)
+{
+  /* USER CODE BEGIN StartTask03 */
+  /* Infinite loop */
+  for(;;)
+  {
+    // Đọc IMU mất khoảng vài ms (Qua I2C)
+    // Nếu để chung với Task_Control sẽ làm méo chu kỳ 10ms của PID
+    ICM_ReadAccelGyro(&hi2c1, &imu_data);
+    ICM_ReadMag(&hi2c1, &imu_data);
+    
+    osDelay(10); // Đọc tốc độ 100Hz
+  }
+  /* USER CODE END StartTask03 */
+}
+
+/* USER CODE BEGIN Header_StartTask04 */
+/**
+* @brief Function implementing the Task_Comm thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartTask04 */
+void StartTask04(void *argument)
+{
+  /* USER CODE BEGIN StartTask04 */
+  /* Infinite loop */
+  for(;;)
+  {
+    UART_Comm_Task(); // Gọi hàm xử lý Queue của UART
+  }
+  /* USER CODE END StartTask04 */
+}
+
+/**
+  * @brief  Period elapsed callback in non blocking mode
+  * @note   This function is called  when TIM4 interrupt took place, inside
+  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+  * a global variable "uwTick" used as application time base.
+  * @param  htim : TIM handle
+  * @retval None
+  */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  /* USER CODE BEGIN Callback 0 */
+
+  /* USER CODE END Callback 0 */
+  if (htim->Instance == TIM4)
+  {
+    HAL_IncTick();
+  }
+  /* USER CODE BEGIN Callback 1 */
+
+  /* USER CODE END Callback 1 */
+}
 
 /**
   * @brief  This function is executed in case of error occurrence.

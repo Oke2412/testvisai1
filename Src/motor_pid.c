@@ -40,6 +40,41 @@ float PID_Compute(PID_Controller_t *pid, float setpoint, float measured, float d
 
     return output;
 }
+/*
+ * HÀM ĐIỀU KHIỂN BÁM VẬN TỐC (DÙNG ENCODER ĐỘC LẬP CHO TỪNG BÁNH)
+ */
+void Robot_Drive_ClosedLoop(float target_v_mps, float target_w_radps,
+                            RobotOdometry_t *odom, float dt,
+                            PID_Controller_t *pid_L, PID_Controller_t *pid_R,
+                            TIM_HandleTypeDef *htim_pwm_L, TIM_HandleTypeDef *htim_pwm_R,
+                            uint32_t arr_L, uint32_t arr_R,
+                            Motor_Offset_t *offset_L, Motor_Offset_t *offset_R)
+{
+    // --- 1. TÍNH VẬN TỐC 2 BÁNH TỪ V MÀ W ---
+    float cmd_speed_L = target_v_mps - (target_w_radps * WHEEL_BASE_M / 2.0f);
+    float cmd_speed_R = target_v_mps + (target_w_radps * WHEEL_BASE_M / 2.0f);
+
+    if (target_v_mps == 0.0f && target_w_radps == 0.0f) {
+        pid_L->integral = 0.0f;
+        pid_R->integral = 0.0f;
+    }
+
+    // --- 2. TÍNH PID ĐẦU RA (TỶ LỆ %) ---
+    float pwm_L = PID_Compute(pid_L, cmd_speed_L, odom->left.velocity_mps, dt);
+    float pwm_R = PID_Compute(pid_R, cmd_speed_R, odom->right.velocity_mps, dt);
+
+    // [BƯỚC PHANH CỨNG] Khi tốc độ đã tụt về gần 0 (< 0.05 m/s),
+    // cắt điện hoàn toàn để xe không bị rít do PID bù trừ lắt nhắt.
+    if (target_v_mps == 0.0f && target_w_radps == 0.0f &&
+        fabs(odom->left.velocity_mps) < 0.05f && fabs(odom->right.velocity_mps) < 0.05f) {
+        pwm_L = 0.0f;
+        pwm_R = 0.0f;
+    }
+
+    // --- 3. XUẤT PWM ---
+    Motor_SetPWM(htim_pwm_L, TIM_CHANNEL_3, TIM_CHANNEL_4, pwm_L, arr_L, offset_L);
+    Motor_SetPWM(htim_pwm_R, TIM_CHANNEL_3, TIM_CHANNEL_4, pwm_R, arr_R, offset_R);
+}
 
 void Motor_Init(TIM_HandleTypeDef *htim_pwm_L, TIM_HandleTypeDef *htim_pwm_R) {
     // Bật cả 4 kênh PWM (2 kênh cho bánh trái, 2 kênh cho bánh phải)
@@ -91,7 +126,7 @@ uint32_t Motor_AutoTuneSingleChannel(TIM_HandleTypeDef *htim_pwm, uint32_t ch_ac
     // Đảm bảo động cơ đang dừng hẳn trước khi test
     __HAL_TIM_SET_COMPARE(htim_pwm, ch_idle, 0);
     __HAL_TIM_SET_COMPARE(htim_pwm, ch_active, 0);
-    HAL_Delay(300);
+    HAL_Delay(50);
 
     // Bước nhảy tăng PWM: Mỗi lần tăng 1% dải ARR (Ramp-up từ từ)
     uint32_t step = arr_val / 100;
@@ -104,13 +139,13 @@ uint32_t Motor_AutoTuneSingleChannel(TIM_HandleTypeDef *htim_pwm, uint32_t ch_ac
         __HAL_TIM_SET_COMPARE(htim_pwm, ch_active, pulse);
 
         // 2. Đợi 30ms để cuộn dây động cơ nạp từ thông và phản ứng
-        HAL_Delay(30);
+        HAL_Delay(10);
 
         // 3. Đọc giá trị Encoder ban đầu (ép kiểu int16_t để tự xử lý tràn timer 0-65535)
         int16_t start_cnt = (int16_t)htim_enc->Instance->CNT;
 
         // 4. Đợi 50ms để xem bánh xe có nhúc nhích tạo ra xung không
-        HAL_Delay(50);
+        HAL_Delay(30);
 
         // 5. Đọc giá trị Encoder lúc sau
         int16_t end_cnt = (int16_t)htim_enc->Instance->CNT;
@@ -135,7 +170,7 @@ uint32_t Motor_AutoTuneSingleChannel(TIM_HandleTypeDef *htim_pwm, uint32_t ch_ac
 
     // Tắt PWM lập tức sau khi dò xong
     __HAL_TIM_SET_COMPARE(htim_pwm, ch_active, 0);
-    HAL_Delay(200); // Nghỉ 200ms để triệt tiêu quán tính trước khi test chiều ngược lại
+    HAL_Delay(150); // Nghỉ 200ms để triệt tiêu quán tính trước khi test chiều ngược lại
 
     return found_offset;
 }
